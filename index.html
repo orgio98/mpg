@@ -195,6 +195,37 @@
       pointer-events: none;
     }
 
+    .preview-warning {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      max-width: calc(100% - 190px);
+      background: rgba(69, 26, 3, 0.9);
+      border: 1px solid rgba(245, 158, 11, 0.6);
+      color: #fde68a;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      display: none;
+      pointer-events: none;
+    }
+
+    .preview-warning.show {
+      display: block;
+    }
+
+    .codec-tag {
+      display: inline-block;
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 0 5px;
+      margin-right: 4px;
+      border-radius: 4px;
+      background: rgba(245, 158, 11, 0.18);
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      color: #fcd34d;
+    }
+
     .seq-banner {
       margin-top: 8px;
       padding: 7px 11px;
@@ -833,7 +864,7 @@
     <header>
       <div>
         <h1>🎬 MP4 Studio Lite</h1>
-        <div class="hint">VLLO 스타일 확대 필름스트립 타임라인 · 구간 분할(Split) · 연속 미리보기 · 고속 병합</div>
+        <div class="hint">VLLO 스타일 확대 필름스트립 타임라인 · 구간 분할(Split) · 연속 미리보기 · 고속 병합 · H.264 / HEVC(H.265) 지원</div>
       </div>
       <span class="badge" id="engineStatus">FFmpeg 엔진 대기 중</span>
     </header>
@@ -848,6 +879,7 @@
         <div class="video-stage">
           <video id="previewVideo" controls playsinline></video>
           <div class="timecode-hud" id="timecodeHud">00:00.00 / 00:00.00</div>
+          <div class="preview-warning" id="previewWarning">이 브라우저는 HEVC(H.265) 화면을 재생하지 못해 미리보기가 표시되지 않습니다. 구간 지정과 내보내기는 그대로 사용할 수 있습니다.</div>
         </div>
 
         <div class="seq-banner" id="seqBanner">
@@ -980,9 +1012,9 @@
           </div>
 
           <div class="dropzone" id="dropzone">
-            <strong>MP4 추가</strong>
-            <div style="font-size:0.76rem; margin-top:4px;">클릭 또는 파일 드래그 (여러 개 선택 가능)</div>
-            <input type="file" id="fileInput" accept="video/mp4,.mp4" multiple hidden />
+            <strong>영상 추가 (MP4 · MOV)</strong>
+            <div style="font-size:0.76rem; margin-top:4px;">클릭 또는 파일 드래그 (여러 개 선택 가능) · H.264 / HEVC</div>
+            <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mp4,.m4v,.mov" multiple hidden />
           </div>
 
           <ul class="clip-list" id="clipList"></ul>
@@ -996,8 +1028,8 @@
         <div class="mode-group">
           <label for="encodeMode" style="font-size:0.88rem; color:var(--muted);">처리 방식:</label>
           <select id="encodeMode">
-            <option value="copy" selected>빠른 무손실 복사 (-c copy, 태블릿/모바일 권장)</option>
-            <option value="reencode">고속 정밀 프레임 컷 (ultrafast + 최대 1080p)</option>
+            <option value="copy" selected>빠른 무손실 복사 (-c copy, 원본 코덱 유지 · HEVC 권장)</option>
+            <option value="reencode">고속 정밀 프레임 컷 (H.264 변환, ultrafast + 최대 1080p)</option>
           </select>
 
           <label for="maxRes" style="font-size:0.88rem; color:var(--muted);">최대 해상도:</label>
@@ -1016,7 +1048,7 @@
 
       <div class="progress-wrap">
         <progress id="progressBar" value="0" max="100"></progress>
-        <div class="log-box" id="logBox">준비 완료. MP4 파일 2개 이상을 추가하고 ▲/▼ 버튼으로 병합 순서를 정한 뒤 합치기를 눌러보세요.</div>
+        <div class="log-box" id="logBox">준비 완료. MP4/MOV 파일(H.264 · HEVC) 2개 이상을 추가하고 ▲/▼ 버튼으로 병합 순서를 정한 뒤 합치기를 눌러보세요.</div>
       </div>
 
       <div class="result-box" id="resultBox">
@@ -1082,6 +1114,7 @@
       clearAllBtn: document.getElementById('clearAllBtn'),
       previewVideo: document.getElementById('previewVideo'),
       timecodeHud: document.getElementById('timecodeHud'),
+      previewWarning: document.getElementById('previewWarning'),
       seqBanner: document.getElementById('seqBanner'),
       seqBannerText: document.getElementById('seqBannerText'),
       stopSeqBtn: document.getElementById('stopSeqBtn'),
@@ -1847,31 +1880,184 @@
       appendLog('[시스템] FFmpeg 엔진 초기화 완료.');
     }
 
-    function probeVideoFile(file) {
-      return new Promise((resolve, reject) => {
-        const url = URL.createObjectURL(file);
+    // ===== MP4/MOV 컨테이너 직접 분석 (코덱 판별 + 브라우저가 HEVC를 못 읽을 때의 대체 메타데이터) =====
+    const CODEC_BY_FOURCC = {
+      hvc1: 'hevc', hev1: 'hevc', dvh1: 'hevc', dvhe: 'hevc',
+      avc1: 'h264', avc3: 'h264'
+    };
+
+    function boxFourcc(view, pos) {
+      return String.fromCharCode(view.getUint8(pos), view.getUint8(pos + 1), view.getUint8(pos + 2), view.getUint8(pos + 3));
+    }
+
+    function* childBoxes(view, start, end) {
+      let p = start;
+      while (p + 8 <= end) {
+        let size = view.getUint32(p);
+        const type = boxFourcc(view, p + 4);
+        let headerLen = 8;
+        if (size === 1) {
+          if (p + 16 > end) return;
+          size = Number(view.getBigUint64(p + 8));
+          headerLen = 16;
+        } else if (size === 0) {
+          size = end - p;
+        }
+        if (size < headerLen || p + size > end) return;
+        yield { type, start: p + headerLen, end: p + size };
+        p += size;
+      }
+    }
+
+    function findBox(view, parent, type) {
+      for (const box of childBoxes(view, parent.start, parent.end)) {
+        if (box.type === type) return box;
+      }
+      return null;
+    }
+
+    function parseMoov(view) {
+      const root = { start: 0, end: view.byteLength };
+      const info = { codec: 'unknown', duration: 0, width: 0, height: 0 };
+
+      const mvhd = findBox(view, root, 'mvhd');
+      if (mvhd) {
+        let timescale, dur;
+        if (view.getUint8(mvhd.start) === 1) {
+          timescale = view.getUint32(mvhd.start + 20);
+          dur = Number(view.getBigUint64(mvhd.start + 24));
+        } else {
+          timescale = view.getUint32(mvhd.start + 12);
+          dur = view.getUint32(mvhd.start + 16);
+        }
+        if (timescale > 0) info.duration = dur / timescale;
+      }
+
+      for (const trak of childBoxes(view, root.start, root.end)) {
+        if (trak.type !== 'trak') continue;
+        const mdia = findBox(view, trak, 'mdia');
+        const hdlr = mdia && findBox(view, mdia, 'hdlr');
+        if (!hdlr || boxFourcc(view, hdlr.start + 8) !== 'vide') continue;
+        const minf = findBox(view, mdia, 'minf');
+        const stbl = minf && findBox(view, minf, 'stbl');
+        const stsd = stbl && findBox(view, stbl, 'stsd');
+        if (!stsd || stsd.end - stsd.start < 8 + 36) continue;
+
+        const entry = stsd.start + 8;
+        const fmt = boxFourcc(view, entry + 4);
+        info.codec = CODEC_BY_FOURCC[fmt] || fmt.trim().toLowerCase() || 'unknown';
+        let w = view.getUint16(entry + 32);
+        let h = view.getUint16(entry + 34);
+
+        // 세로 촬영 영상(회전 메타데이터 90°/270°)은 가로·세로를 바꿔 표시 크기로 맞춤
+        const tkhd = findBox(view, trak, 'tkhd');
+        if (tkhd) {
+          const m = tkhd.start + (view.getUint8(tkhd.start) === 1 ? 52 : 40);
+          if (m + 20 <= tkhd.end) {
+            const a = view.getInt32(m), b = view.getInt32(m + 4);
+            const c = view.getInt32(m + 12), d = view.getInt32(m + 16);
+            if (a === 0 && d === 0 && b !== 0 && c !== 0) [w, h] = [h, w];
+          }
+        }
+        info.width = w;
+        info.height = h;
+        break;
+      }
+      return info;
+    }
+
+    async function readMp4Info(file) {
+      let offset = 0;
+      while (offset + 8 <= file.size) {
+        const head = new DataView(await file.slice(offset, offset + 16).arrayBuffer());
+        if (head.byteLength < 8) break;
+        let size = head.getUint32(0);
+        const type = boxFourcc(head, 4);
+        let headerLen = 8;
+        if (size === 1) {
+          if (head.byteLength < 16) break;
+          size = Number(head.getBigUint64(8));
+          headerLen = 16;
+        } else if (size === 0) {
+          size = file.size - offset;
+        }
+        if (size < headerLen) break;
+        if (type === 'moov') {
+          if (size > 256 * 1024 * 1024) return null;
+          const buf = await file.slice(offset + headerLen, offset + size).arrayBuffer();
+          return parseMoov(new DataView(buf));
+        }
+        offset += size;
+      }
+      return null;
+    }
+    // ===== 컨테이너 분석 끝 =====
+
+    function probeWithBrowser(url) {
+      return new Promise(resolve => {
         const tempVideo = document.createElement('video');
+        let done = false;
+        const finish = value => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          tempVideo.removeAttribute('src');
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(null), 8000);
         tempVideo.preload = 'metadata';
+        tempVideo.muted = true;
+        tempVideo.onloadedmetadata = () => finish({
+          duration: Number.isFinite(tempVideo.duration) ? tempVideo.duration : 0,
+          width: tempVideo.videoWidth,
+          height: tempVideo.videoHeight
+        });
+        tempVideo.onerror = () => finish(null);
         tempVideo.src = url;
-        tempVideo.onloadedmetadata = () => {
-          resolve({
-            url,
-            duration: Number(tempVideo.duration.toFixed(3)),
-            width: tempVideo.videoWidth,
-            height: tempVideo.videoHeight
-          });
-        };
-        tempVideo.onerror = () => {
-          URL.revokeObjectURL(url);
-          reject(new Error(`메타데이터를 읽을 수 없습니다: ${file.name}`));
-        };
       });
     }
 
+    async function probeVideoFile(file) {
+      const url = URL.createObjectURL(file);
+      const [browserMeta, boxInfo] = await Promise.all([
+        probeWithBrowser(url),
+        readMp4Info(file).catch(() => null)
+      ]);
+      const codec = boxInfo?.codec || 'unknown';
+
+      if (browserMeta && browserMeta.duration > 0 && browserMeta.width > 0 && browserMeta.height > 0) {
+        return {
+          url,
+          duration: Number(browserMeta.duration.toFixed(3)),
+          width: browserMeta.width,
+          height: browserMeta.height,
+          codec,
+          noPreview: false
+        };
+      }
+
+      // 브라우저가 영상 트랙(HEVC 등)을 디코딩하지 못하는 경우: 컨테이너에서 읽은 정보로 편집·내보내기만 지원
+      const duration = browserMeta?.duration > 0 ? browserMeta.duration : (boxInfo?.duration || 0);
+      if (boxInfo && duration > 0 && boxInfo.width > 0 && boxInfo.height > 0) {
+        return {
+          url,
+          duration: Number(duration.toFixed(3)),
+          width: boxInfo.width,
+          height: boxInfo.height,
+          codec,
+          noPreview: true
+        };
+      }
+
+      URL.revokeObjectURL(url);
+      throw new Error(`메타데이터를 읽을 수 없습니다: ${file.name}`);
+    }
+
     async function addFiles(fileList) {
-      const files = Array.from(fileList).filter(f => f.type === 'video/mp4' || f.name.toLowerCase().endsWith('.mp4'));
+      const files = Array.from(fileList).filter(f =>
+        f.type === 'video/mp4' || f.type === 'video/quicktime' || /\.(mp4|m4v|mov)$/i.test(f.name));
       if (!files.length) {
-        alert('MP4 형식의 파일만 추가할 수 있습니다.');
+        alert('MP4 / MOV 형식(H.264 · HEVC)의 파일만 추가할 수 있습니다.');
         return;
       }
 
@@ -1887,6 +2073,8 @@
             duration: meta.duration,
             width: meta.width,
             height: meta.height,
+            codec: meta.codec,
+            noPreview: meta.noPreview,
             thumbs: [],
             ranges: [{ id: initialRangeId, start: 0, end: meta.duration, enabled: true }],
             activeRangeId: initialRangeId
@@ -1894,10 +2082,14 @@
           clips.push(newClip);
           if (!selectedClipId) selectedClipId = newClip.id;
 
-          extractThumbnails(file, meta.duration, 14).then(thumbs => {
-            newClip.thumbs = thumbs;
-            if (selectedClipId === newClip.id) renderFilmstrip(newClip);
-          });
+          if (meta.noPreview) {
+            appendLog(`[안내] ${file.name}: 이 브라우저에서 ${meta.codec === 'hevc' ? 'HEVC(H.265)' : '영상'} 화면을 재생할 수 없어 미리보기 없이 추가했습니다. 구간 지정과 내보내기는 가능합니다.`);
+          } else {
+            extractThumbnails(file, meta.duration, 14).then(thumbs => {
+              newClip.thumbs = thumbs;
+              if (selectedClipId === newClip.id) renderFilmstrip(newClip);
+            });
+          }
         } catch (err) {
           appendLog(`[오류] ${err.message}`);
         }
@@ -1924,6 +2116,7 @@
         el.previewVideo.removeAttribute('src');
         el.previewVideo.load();
         el.currentClipLabel.textContent = '선택된 클립 없음';
+        el.previewWarning.classList.remove('show');
         el.addRangeBtn.disabled = true;
         el.resetRangeBtn.disabled = true;
         el.filmstripThumbs.innerHTML = '';
@@ -1935,7 +2128,8 @@
       }
 
       el.previewVideo.src = clip.url;
-      el.currentClipLabel.textContent = `${clip.name} (${clip.width}×${clip.height})`;
+      el.currentClipLabel.textContent = `${clip.name} (${clip.width}×${clip.height}${clip.codec === 'hevc' ? ' · HEVC' : ''})`;
+      el.previewWarning.classList.toggle('show', !!clip.noPreview);
       el.addRangeBtn.disabled = false;
       el.resetRangeBtn.disabled = false;
 
@@ -1979,7 +2173,7 @@
           <div class="clip-meta">
             <div class="clip-title">${idx + 1}. ${escapeHtml(clip.name)}</div>
             <div class="clip-sub">
-              체크 ${checkedCount}/${clip.ranges.length} · ${totalSel}s / ${clip.duration.toFixed(2)}s
+              ${clip.codec === 'hevc' ? '<span class="codec-tag">HEVC</span>' : ''}체크 ${checkedCount}/${clip.ranges.length} · ${totalSel}s / ${clip.duration.toFixed(2)}s
             </div>
           </div>
           <div class="clip-actions" onclick="event.stopPropagation()">
@@ -2130,6 +2324,21 @@
           appendLog(`[안내] 클립들의 해상도가 서로 달라(${[...sizeKinds].join(', ')}) 무손실 복사 대신 재인코딩 방식으로 자동 전환합니다.`);
         }
 
+        // H.264 와 HEVC 처럼 코덱이 서로 다른 클립도 무손실 복사로는 이어 붙일 수 없으므로 재인코딩으로 전환
+        const codecKinds = new Set(tasks.map(t => t.clip.codec || 'unknown'));
+        if (mode === 'copy' && codecKinds.size > 1) {
+          mode = 'reencode';
+          appendLog(`[안내] 클립들의 코덱이 서로 달라(${[...codecKinds].join(', ').toUpperCase()}) 무손실 복사 대신 재인코딩(H.264) 방식으로 자동 전환합니다.`);
+        }
+
+        // HEVC 를 그대로 복사할 때는 hvc1 태그를 붙여야 iPhone/Mac(QuickTime) 등에서 재생됨
+        const hevcTag = (mode === 'copy' && codecKinds.size === 1 && codecKinds.has('hevc')) ? ['-tag:v', 'hvc1'] : [];
+        if (hevcTag.length) {
+          appendLog('[안내] HEVC(H.265) 원본을 화질 손실 없이 그대로 복사합니다.');
+        } else if (mode === 'reencode' && codecKinds.has('hevc')) {
+          appendLog('[안내] HEVC(H.265) 원본을 H.264로 변환합니다. 디코딩 때문에 H.264 원본보다 시간이 더 걸릴 수 있습니다.');
+        }
+
         const firstClip = tasks[0].clip;
         const { w: baseW, h: baseH } = computeTargetSize(firstClip.width, firstClip.height, capRes);
 
@@ -2167,6 +2376,7 @@
               '-avoid_negative_ts', 'make_zero',
               // 파일마다 다른 영상 타임스케일을 통일 (병합 시 "incorrect timestamps" 경고 및 재생 속도 오류 방지)
               '-video_track_timescale', '90000',
+              ...hevcTag,
               segName
             ], label);
           } else {
@@ -2214,6 +2424,7 @@
             '-safe', '0',
             '-i', 'concat_list.txt',
             '-c', 'copy',
+            ...hevcTag,
             '-movflags', '+faststart',
             finalName
           ], '구간 이어 붙이기(병합)');
@@ -2377,7 +2588,7 @@
         .map((range, idx) => ({ clip, range, rangeIndex: idx }))
         .filter(t => t.range.enabled);
       if (!tasks.length) return;
-      const baseName = clip.name.replace(/\.mp4$/i, '');
+      const baseName = clip.name.replace(/\.(mp4|m4v|mov)$/i, '');
       processTasks(tasks, `${baseName}_${tasks.length}ranges_merged.mp4`);
     };
 
